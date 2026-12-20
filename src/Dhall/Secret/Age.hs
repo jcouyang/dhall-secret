@@ -1,3 +1,4 @@
+{-# LANGUAGE CPP #-}
 {-# LANGUAGE OverloadedStrings #-}
 module Dhall.Secret.Age
   ( encrypt,
@@ -101,11 +102,18 @@ encryptChunks acc key nonce msg = case BS.splitAt (64 * 1024) msg of
     encrypted <- encryptChunk key nonce head' (BS.pack [0])
     encryptChunks (acc <> encrypted) key (incNonce nonce) tail'
 
+initialize :: ByteArrayAccess k => k -> CC.Nonce -> CryptoFailable CC.State
+#if MIN_VERSION_crypton(2,0,1)
+initialize k nonce = (`CC.initialize` nonce) <$> CC.key k
+#else
+initialize = CC.initialize
+#endif
+
 encryptChunk :: ByteString -> ByteString -> ByteString -> ByteString -> IO ByteString
 encryptChunk key nonce msg isFinal = do
   st <- throwCryptoErrorIO $ do
     payloadNonce <- CC.nonce12 $ (nonce <> isFinal)
-    CC.finalizeAAD <$> CC.initialize key payloadNonce
+    CC.finalizeAAD <$> initialize key payloadNonce
   let (e, st1) = CC.encrypt msg st
   let tag = CC.finalize st1
   return $ e <> (convert tag)
@@ -114,7 +122,7 @@ decryptChunk :: ByteString -> ByteString -> ByteString -> ByteString -> IO ByteS
 decryptChunk key nonce cipherblob isFinal = do
   st1 <- throwCryptoErrorIO $ do
     payloadNonce <- CC.nonce12 $ (nonce <> isFinal)
-    CC.finalizeAAD <$> CC.initialize key payloadNonce
+    CC.finalizeAAD <$> initialize key payloadNonce
   let (msg, tag) = BS.splitAt (BS.length cipherblob - 16) cipherblob
   let (d, st2) = CC.decrypt msg st1
   let authtag = CC.finalize st2
@@ -157,7 +165,7 @@ findFileKey identities (Header stanza _mac) = hasKey <$> identities <*> stanza
       let salt = (convert theirPk) <> (convert pk)
       let wrappingKey = hkdf "age-encryption.org/v1/X25519" (convert shareKey) salt
       nonce <- CC.nonce12 (zeroNonceOf 12)
-      st0 <- CC.initialize wrappingKey nonce
+      st0 <- initialize wrappingKey nonce
       let fileKey = stzBody stz
       let (e, tag) = BS.splitAt (BS.length fileKey - 16) fileKey
       let (d, st1) = CC.decrypt e st0
@@ -188,7 +196,7 @@ mkStanza fileKey (X25519Recipient theirPK) = do
   let wrappingKey = hkdf "age-encryption.org/v1/X25519" (convert shareKey) salt
   body <- throwCryptoErrorIO $ do
     nonce <- CC.nonce12 (BS.pack $ take 12 $ repeat 0)
-    st0 <- CC.initialize wrappingKey nonce
+    st0 <- initialize wrappingKey nonce
     let (e, st1) = CC.encrypt fileKey st0
     return $ e <> (convert $ CC.finalize st1)
   pure Stanza {stzType = "X25519", stzBody = body, stzArgs = [encodeBase64Unpadded (convert ourPK)]}
